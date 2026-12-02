@@ -279,6 +279,7 @@ async def regenerate_summary_endpoint(
 async def update_bid_status_endpoint(
     bid_request_id: int,
     request: BidStatusUpdate,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(get_current_user)
 ):
     """
@@ -291,17 +292,20 @@ async def update_bid_status_endpoint(
             status_code=400,
             detail="Bid status must be 'approved' or 'rejected'"
         )
-    
+
     updated_request = update_bid_status(
         bid_request_id=bid_request_id,
         bid_status=request.bid_status,
         user_id=current_user["id"]
     )
 
-    # Approved: fetch the full UNGM notice and store it in approved_tenders
+    # Approved (G1): fetch the full UNGM notice and store it in approved_tenders, then have the
+    # AI create the S05 opt-in card in the background and send it straight to the CEO.
     if request.bid_status == "approved":
         from api.approved_tenders import store_approved_tender
         await store_approved_tender(bid_request_id)
+        from api.optin_partners import auto_create_optin_card
+        background_tasks.add_task(auto_create_optin_card, bid_request_id)
 
     return updated_request
 

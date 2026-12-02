@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends
 from api.auth import get_current_user
 import api.approved_tenders  # noqa: F401  (ensures approved_tenders exists)
 import api.ai_tenders  # noqa: F401  (ensures ai_tenders exists)
+import api.optin_partners  # noqa: F401  (ensures tender_stage exists)
 
 router = APIRouter()
 
@@ -116,6 +117,20 @@ async def get_dashboard(current_user: dict = Depends(get_current_user)):
         """, (uid, RECENT_LIMIT))]
         for p in proposals:
             p["deadline_utc"] = parse_ungm_deadline(p["deadline"])
+
+        # S05 step 3/7: opt-in approved by the CEO but not yet marked opted in. Shown as a
+        # reminder to the tender owner, and as a near-deadline escalation to the CEO.
+        optin_reminders = [dict(r) for r in conn.execute("""
+            SELECT at.id, at.tender_notice_id, at.title, at.agency, at.reference, at.deadline,
+                   ts.optin_approved_at
+            FROM tender_stage ts
+            JOIN approved_tenders at ON at.id = ts.approved_tender_id
+            WHERE ts.optin_approved_at IS NOT NULL AND ts.optin_status != 'opted_in'
+              AND (at.requested_by_user_id = :u OR at.approved_by_user_id = :u)
+        """, {"u": uid})]
+        for t in optin_reminders:
+            t["deadline_utc"] = parse_ungm_deadline(t["deadline"])
+        optin_reminders.sort(key=lambda t: t["deadline_utc"] or "9999")
     finally:
         conn.close()
 
@@ -129,4 +144,5 @@ async def get_dashboard(current_user: dict = Depends(get_current_user)):
         "recent_requests": recent_requests,
         "upcoming_deadlines": upcoming,
         "proposals": proposals,
+        "optin_reminders": optin_reminders,
     }

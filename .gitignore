@@ -1,0 +1,13 @@
+# Secrets: real values live only in .env on each machine (see .env.example)
+.env
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Local data: DB backups, uploaded/downloaded files
+*.backup*.db
+uploads/
+tender_docs/

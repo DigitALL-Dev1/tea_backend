@@ -6,6 +6,7 @@ status 'queued'. An AI worker can later pick up queued rows, write `ai_result` a
 the status to 'done' (or 'error').
 """
 import html
+import json
 import os
 import sqlite3
 from typing import List, Optional
@@ -57,6 +58,7 @@ def init_ai_tenders_table():
         ("proposal_html", "TEXT"),          # proposal document (HTML), AI-generated then user-edited
         ("proposal_source", "TEXT"),        # template | ai | user
         ("proposal_updated_at", "TIMESTAMP"),
+        ("proposal_cover", "TEXT"),         # JSON: cover page text the user edited (see ProposalCover)
     ):
         if column not in existing:
             conn.execute(f"ALTER TABLE ai_tenders ADD COLUMN {column} {ddl}")
@@ -68,40 +70,18 @@ def _esc(value: Optional[str]) -> str:
     return html.escape(value or "")
 
 
-def proposal_template(t: dict) -> str:
-    """Starter proposal shown until the AI writes one. Section bodies are placeholders."""
-    title = _esc(t.get("title")) or f"UNGM Notice {_esc(t.get('tender_notice_id'))}"
-    sections = [
-        ("1. Executive summary",
-         "Summarise our understanding of the requirement, our proposed solution and why GREEN DigitALL is the right partner."),
-        ("2. Understanding of the requirement",
-         "Restate the objectives and scope of work from the notice, and note any assumptions."),
-        ("3. Technical approach and methodology",
-         "Describe the proposed solution, equipment or services, standards followed and how they meet the minimum requirements."),
-        ("4. Work plan and timeline",
-         "Key phases, milestones and delivery dates."),
-        ("5. Team and relevant experience",
-         "Key personnel, local partners and similar projects delivered."),
-        ("6. Quality, safety and after-sales support",
-         "Quality assurance, health and safety, warranty, maintenance and training."),
-        ("7. Financial proposal",
-         "Summary of pricing (detailed in the separate price schedule)."),
-        ("8. Compliance checklist",
-         "Confirm each mandatory requirement and document requested in the solicitation."),
-    ]
-    body = "".join(f"<h2>{h}</h2><p><em>{p}</em></p>" for h, p in sections)
-    return (
-        f"<h1>Proposal: {title}</h1>"
-        "<table><tbody>"
-        f"<tr><th>Buyer</th><td>{_esc(t.get('agency'))}</td></tr>"
-        f"<tr><th>Notice type</th><td>{_esc(t.get('notice_type'))}</td></tr>"
-        f"<tr><th>Reference</th><td>{_esc(t.get('reference'))}</td></tr>"
-        f"<tr><th>Country</th><td>{_esc(t.get('countries'))}</td></tr>"
-        f"<tr><th>Submission deadline</th><td>{_esc(t.get('deadline'))}</td></tr>"
-        "<tr><th>Submitted by</th><td>GREEN DigitALL</td></tr>"
-        "</tbody></table>"
-        + body
-    )
+ANNEXES_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates", "standard_annexes.html")
+
+
+def standard_annexes() -> str:
+    """GREEN's standard annexes (project references, CVs, certificates, financials...), built from
+    the reference proposal PDF by tools/build_annexes.py. Read on each call so a rebuilt file is
+    picked up without a restart. Empty if the file is missing."""
+    try:
+        with open(ANNEXES_PATH, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
 
 
 class MoveToAiRequest(BaseModel):
@@ -185,14 +165,25 @@ async def list_ai_tenders(current_user: dict = Depends(get_current_user)):
     return [dict(r) for r in rows]
 
 
+class ProposalCover(BaseModel):
+    """Text on the proposal's cover page; empty fields fall back to the tender's data."""
+    reference: str = ""
+    title: str = ""
+    proposal_type: str = ""
+    presented_to: str = ""
+    proposed_by: str = ""
+
+
 class AiTenderDetailResponse(AiTenderResponse):
     proposal_html: str
     proposal_source: str
     proposal_updated_at: Optional[str]
+    proposal_cover: ProposalCover
 
 
 class ProposalUpdate(BaseModel):
     proposal_html: str
+    proposal_cover: Optional[ProposalCover] = None  # omitted = keep the saved cover
 
 
 def _get_owned(conn: sqlite3.Connection, ai_tender_id: int, user_id: int) -> sqlite3.Row:
@@ -204,12 +195,38 @@ def _get_owned(conn: sqlite3.Connection, ai_tender_id: int, user_id: int) -> sql
     return row
 
 
+def _default_cover(d: dict) -> dict:
+    return {
+        "reference": d.get("reference") or "",
+        "title": d.get("title") or "",
+        "proposal_type": "Technical Proposal",
+        "presented_to": d.get("agency") or "",
+        "proposed_by": "GREEN Limited",
+    }
+
+
 def _detail(row: sqlite3.Row) -> dict:
     d = dict(row)
     if not d.get("proposal_html"):
-        d["proposal_html"] = proposal_template(d)
+        d["proposal_html"] = ""  # empty until the user writes or inserts something
         d["proposal_source"] = "template"
+    try:
+        saved = json.loads(d.get("proposal_cover") or "{}")
+    except ValueError:
+        saved = {}
+    # saved values win; blanks fall back to the tender's own data
+    d["proposal_cover"] = {k: (saved.get(k) or v) for k, v in _default_cover(d).items()}
     return d
+
+
+@router.get("/standard-annexes")
+async def get_standard_annexes(current_user: dict = Depends(get_current_user)):
+    """The standard annexes as editor HTML, to insert into a proposal that was saved before they
+    were part of the template. (Declared before /{ai_tender_id} so the path isn't taken as an id.)"""
+    content = standard_annexes()
+    if not content:
+        raise HTTPException(status_code=404, detail="Standard annexes are not set up on the server")
+    return {"html": content}
 
 
 @router.get("/{ai_tender_id}", response_model=AiTenderDetailResponse)
@@ -233,12 +250,20 @@ async def save_proposal(
         raise HTTPException(status_code=413, detail="Proposal is too large")
     conn = get_db_connection()
     try:
-        _get_owned(conn, ai_tender_id, current_user["id"])
+        row = _get_owned(conn, ai_tender_id, current_user["id"])
+        from api.proposal_review import assert_editable  # here: that module imports this one
+        review_status = assert_editable(row)  # locked while with Technical review; a change clears approval
         conn.execute("""
             UPDATE ai_tenders
-            SET proposal_html = ?, proposal_source = 'user', proposal_updated_at = CURRENT_TIMESTAMP
+            SET proposal_html = ?, proposal_source = 'user', proposal_updated_at = CURRENT_TIMESTAMP,
+                review_status = ?
             WHERE id = ?
-        """, (request.proposal_html, ai_tender_id))
+        """, (request.proposal_html, review_status, ai_tender_id))
+        if request.proposal_cover is not None:
+            conn.execute(
+                "UPDATE ai_tenders SET proposal_cover = ? WHERE id = ?",
+                (json.dumps(request.proposal_cover.model_dump(), ensure_ascii=False), ai_tender_id),
+            )
         conn.commit()
         return _detail(_get_owned(conn, ai_tender_id, current_user["id"]))
     finally:

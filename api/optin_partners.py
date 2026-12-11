@@ -22,6 +22,7 @@ Partners (only when the tender needs one):
 The CEO is the user who approved the tender (approved_tenders.approved_by_user_id).
 Stage complete = opted in AND (partner confirmed OR partner not needed).
 """
+import asyncio
 import json
 import os
 import sqlite3
@@ -151,6 +152,15 @@ def init_tables():
         conn.execute("ALTER TABLE tender_stage ADD COLUMN optin_registration_note TEXT")
     if "partner_search_summary" not in stage_cols:
         conn.execute("ALTER TABLE tender_stage ADD COLUMN partner_search_summary TEXT")
+    for column in ("partner_search_status", "partner_search_error", "partner_search_started_at"):
+        if column not in stage_cols:  # status: NULL | running | done | failed
+            conn.execute(f"ALTER TABLE tender_stage ADD COLUMN {column} TEXT")
+    # a search that was running when the backend stopped will never finish
+    conn.execute(
+        "UPDATE tender_stage SET partner_search_status = 'failed', "
+        "partner_search_error = 'Interrupted by a backend restart, run the search again' "
+        "WHERE partner_search_status = 'running'"
+    )
     partner_cols = {r["name"] for r in conn.execute("PRAGMA table_info(tender_partners)")}
     if "confirmation_file_path" not in partner_cols:
         conn.execute("ALTER TABLE tender_partners ADD COLUMN confirmation_file_path TEXT")
@@ -764,8 +774,53 @@ async def ai_partner_recommendation(approved_id: int, current_user: dict = Depen
     return out
 
 
-@router.post("/{approved_id}/shortlist")
+_running_jobs: set[asyncio.Task] = set()  # keep references so tasks aren't garbage-collected
+
+
+@router.post("/{approved_id}/shortlist", status_code=202)
 async def ai_shortlist(approved_id: int, current_user: dict = Depends(get_current_user)):
+    """Starts the partner web search in the background (it takes 1-3 minutes, longer than a proxy
+    like nginx waits) and returns at once with stage.partner_search_status = 'running'.
+    Poll GET /{approved_id} until the status is 'done' or 'failed'."""
+    conn = db()
+    try:
+        _tender(conn, approved_id, current_user)
+        conn.commit()
+        started = conn.execute(
+            "UPDATE tender_stage SET partner_search_status = 'running', partner_search_error = NULL, "
+            "partner_search_started_at = CURRENT_TIMESTAMP "
+            "WHERE approved_tender_id = ? AND COALESCE(partner_search_status, '') <> 'running'",
+            (approved_id,),
+        ).rowcount
+        conn.commit()
+        if started:
+            task = asyncio.create_task(_partner_search_job(approved_id, dict(current_user)))
+            _running_jobs.add(task)
+            task.add_done_callback(_running_jobs.discard)
+        return _state(conn, approved_id, current_user)
+    finally:
+        conn.close()
+
+
+async def _partner_search_job(approved_id: int, user: dict) -> None:
+    """Background wrapper: records 'done' or 'failed' (with a readable error). Never raises."""
+    status, error = "done", None
+    try:
+        await _partner_search(approved_id, user)
+    except HTTPException as exc:
+        status, error = "failed", str(exc.detail)
+    except Exception as exc:  # noqa: BLE001 - store anything else so the UI can show it
+        status, error = "failed", f"Partner search failed: {exc}"[:400]
+    conn = db()
+    conn.execute(
+        "UPDATE tender_stage SET partner_search_status = ?, partner_search_error = ? WHERE approved_tender_id = ?",
+        (status, error, approved_id),
+    )
+    conn.commit()
+    conn.close()
+
+
+async def _partner_search(approved_id: int, current_user: dict) -> None:
     """Finds local partner companies on the web for this tender:
     1) AI reads the tender -> delivery location, sector, services, search queries;
     2) AI searches the web for real companies and their contact details;
@@ -870,9 +925,7 @@ async def ai_shortlist(approved_id: int, current_user: dict = Depends(get_curren
          approved_id),
     )
     conn.commit()
-    out = _state(conn, approved_id, current_user)
     conn.close()
-    return out
 
 
 @router.post("/tender-partners/{tp_id}/draft-email")

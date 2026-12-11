@@ -6,6 +6,7 @@ Each AI tender keeps its solicitation documents (ToR, instructions to bidders, r
 Files are stored privately under tender_docs/ (served only through the authenticated endpoint) and
 their text is extracted so the AI proposal step can read them.
 """
+import asyncio
 import base64
 import io
 import json
@@ -33,7 +34,7 @@ DOCS_DIR = os.path.join(BASE_DIR, "tender_docs")
 UNGM_ROOT = "https://www.ungm.org"
 
 ALLOWED_EXT = {
-    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".txt", ".rtf",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx", ".csv", ".txt", ".rtf",
     ".png", ".jpg", ".jpeg", ".webp", ".zip",
 }
 MAX_FILE_BYTES = 50 * 1024 * 1024
@@ -67,6 +68,12 @@ def init_table():
             CHECK (source IN ('ungm', 'upload'))
         )
     """)
+    doc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(ai_tender_documents)")}
+    for column in ("doc_type", "doc_summary"):  # set by the AI analysis (Step 1: classify each file)
+        if column not in doc_cols:
+            conn.execute(f"ALTER TABLE ai_tender_documents ADD COLUMN {column} TEXT")
+    if "included" not in doc_cols:  # Step 3: Kowsalya ticks Include / Skip (new files start included)
+        conn.execute("ALTER TABLE ai_tender_documents ADD COLUMN included INTEGER NOT NULL DEFAULT 1")
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(ai_tenders)")}
     if "ungm_docs_checked_at" not in cols:
         conn.execute("ALTER TABLE ai_tenders ADD COLUMN ungm_docs_checked_at TIMESTAMP")
@@ -74,9 +81,33 @@ def init_table():
         ("documents_analysis", "TEXT"),          # JSON from the AI document analysis
         ("documents_analysis_doc_ids", "TEXT"),  # JSON list of document ids that analysis covered
         ("documents_analysed_at", "TIMESTAMP"),
+        ("documents_analysis_status", "TEXT"),   # NULL | running | done | failed
+        ("documents_analysis_error", "TEXT"),
+        ("documents_analysis_skipped", "TEXT"),  # JSON list of files the AI could not read
+        ("documents_confirmed_ids", "TEXT"),     # Step 3: JSON list of the files confirmed for the next steps
+        ("documents_confirmed_at", "TIMESTAMP"),
+        ("documents_confirmed_by", "TEXT"),
+        ("proposal_outline", "TEXT"),            # Step 4 (separate pipeline): JSON outline, built from the Brief
+        ("proposal_outline_doc_ids", "TEXT"),    # JSON list of document ids the outline was built from
+        ("outline_generated_at", "TIMESTAMP"),
+        ("proposal_outline_status", "TEXT"),     # NULL | running | done | failed
+        ("proposal_outline_error", "TEXT"),
+        ("outline_approved_at", "TIMESTAMP"),     # Step 5: Kowsalya approved the outline (NULL = not yet)
+        ("outline_approved_by", "TEXT"),
     ):
         if column not in cols:
             conn.execute(f"ALTER TABLE ai_tenders ADD COLUMN {column} {ddl}")
+    # a job running when the backend stopped will never finish
+    conn.execute(
+        "UPDATE ai_tenders SET documents_analysis_status = 'failed', "
+        "documents_analysis_error = 'Interrupted by a backend restart, run it again' "
+        "WHERE documents_analysis_status = 'running'"
+    )
+    conn.execute(
+        "UPDATE ai_tenders SET proposal_outline_status = 'failed', "
+        "proposal_outline_error = 'Interrupted by a backend restart, run it again' "
+        "WHERE proposal_outline_status = 'running'"
+    )
     conn.commit()
     conn.close()
 
@@ -97,7 +128,7 @@ def _safe_name(name: str) -> str:
 
 
 def _extract_text(data: bytes, ext: str) -> Optional[str]:
-    """Best-effort plain text from PDF / Word / text files; None for anything else."""
+    """Best-effort plain text from PDF / Word / Excel / text files; None for anything else."""
     try:
         if ext == ".pdf":
             import fitz  # PyMuPDF
@@ -113,12 +144,38 @@ def _extract_text(data: bytes, ext: str) -> Optional[str]:
             text = "\n".join(parts)
         elif ext in (".txt", ".csv"):
             text = data.decode("utf-8", errors="replace")
+        elif ext in (".xlsx", ".xlsm", ".xls"):
+            from api.doc_to_html import sheets_text
+            text = sheets_text(data, ext)
         else:
             return None
     except Exception:
         return None
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return text[:MAX_TEXT_CHARS] or None
+
+
+TEXT_EXT = (".pdf", ".docx", ".txt", ".csv", ".xlsx", ".xlsm", ".xls")
+
+
+def _fill_missing_text(conn, ai_tender_id: Optional[int] = None) -> None:
+    """Extract text for stored files that have none yet: files uploaded before a reader existed
+    (Excel), or stored on a server that was missing PyMuPDF / python-docx at the time."""
+    rows = conn.execute(
+        "SELECT id, ai_tender_id, name, stored_name FROM ai_tender_documents WHERE text IS NULL"
+        + (" AND ai_tender_id = ?" if ai_tender_id is not None else ""),
+        (ai_tender_id,) if ai_tender_id is not None else (),
+    ).fetchall()
+    for r in rows:
+        ext = os.path.splitext(r["name"])[1].lower()
+        path = os.path.join(DOCS_DIR, str(r["ai_tender_id"]), r["stored_name"])
+        if ext not in TEXT_EXT or not os.path.isfile(path):
+            continue
+        with open(path, "rb") as f:
+            text = _extract_text(f.read(), ext)
+        if text:
+            conn.execute("UPDATE ai_tender_documents SET text = ? WHERE id = ?", (text, r["id"]))
+    conn.commit()
 
 
 def _store(conn, ai_tender_id: int, *, source: str, name: str, data: bytes,
@@ -141,16 +198,41 @@ def _store(conn, ai_tender_id: int, *, source: str, name: str, data: bytes,
 def _list(conn, ai_tender_id: int) -> dict:
     rows = conn.execute("""
         SELECT d.id, d.source, d.name, d.size, d.content_type, d.created_at,
-               d.text IS NOT NULL AS has_text, LENGTH(d.text) AS text_chars, u.username AS uploaded_by
+               d.text IS NOT NULL AS has_text, LENGTH(d.text) AS text_chars, u.username AS uploaded_by,
+               d.doc_type, d.doc_summary, d.included
         FROM ai_tender_documents d LEFT JOIN users u ON u.id = d.uploaded_by_user_id
         WHERE d.ai_tender_id = ? ORDER BY d.source = 'upload', d.id
     """, (ai_tender_id,)).fetchall()
-    checked = conn.execute(
-        "SELECT ungm_docs_checked_at FROM ai_tenders WHERE id = ?", (ai_tender_id,)
+    t = conn.execute(
+        "SELECT ungm_docs_checked_at, documents_confirmed_ids, documents_confirmed_at, documents_confirmed_by "
+        "FROM ai_tenders WHERE id = ?", (ai_tender_id,)
     ).fetchone()
     return {
-        "documents": [{**dict(r), "has_text": bool(r["has_text"])} for r in rows],
-        "ungm_checked_at": checked["ungm_docs_checked_at"] if checked else None,
+        "documents": [{**dict(r), "has_text": bool(r["has_text"]), "included": bool(r["included"])} for r in rows],
+        "ungm_checked_at": t["ungm_docs_checked_at"] if t else None,
+        "confirmation": _confirmation(conn, ai_tender_id, t),
+    }
+
+
+def _included_ids(conn, ai_tender_id: int) -> list[int]:
+    return [r[0] for r in conn.execute(
+        "SELECT id FROM ai_tender_documents WHERE ai_tender_id = ? AND included = 1 ORDER BY id", (ai_tender_id,))]
+
+
+def _confirmation(conn, ai_tender_id: int, t=None) -> dict:
+    """Step 3 state. The saved list only counts while it still matches the ticked files: uploading,
+    deleting or re-ticking a file means the list has to be confirmed again."""
+    if t is None:
+        t = conn.execute(
+            "SELECT documents_confirmed_ids, documents_confirmed_at, documents_confirmed_by FROM ai_tenders WHERE id = ?",
+            (ai_tender_id,),
+        ).fetchone()
+    saved = json.loads(t["documents_confirmed_ids"] or "null") if t else None
+    return {
+        "confirmed": saved is not None and sorted(saved) == _included_ids(conn, ai_tender_id),
+        "confirmed_at": t["documents_confirmed_at"] if t and saved is not None else None,
+        "confirmed_by": t["documents_confirmed_by"] if t and saved is not None else None,
+        "document_ids": saved or [],
     }
 
 
@@ -214,6 +296,12 @@ async def fetch_ungm_documents(ai_tender_id: int, current_user: dict = Depends(g
         conn.execute("UPDATE ai_tenders SET ungm_docs_checked_at = CURRENT_TIMESTAMP WHERE id = ?",
                      (ai_tender_id,))
         conn.commit()
+    finally:
+        conn.close()
+    if downloaded:
+        await _classify_quietly(ai_tender_id)  # Step 1, cheap: a few text samples per file
+    conn = db()
+    try:
         out = _list(conn, ai_tender_id)
     finally:
         conn.close()
@@ -244,6 +332,11 @@ async def upload_documents(
             _store(conn, ai_tender_id, source="upload", name=name, data=data, content_type=ctype,
                    user_id=current_user["id"])
         conn.commit()
+    finally:
+        conn.close()
+    await _classify_quietly(ai_tender_id)  # Step 1, cheap: a few text samples per file
+    conn = db()
+    try:
         return _list(conn, ai_tender_id)
     finally:
         conn.close()
@@ -289,6 +382,77 @@ async def delete_document(ai_tender_id: int, doc_id: int, current_user: dict = D
         conn.close()
 
 
+class IncludeRequest(BaseModel):
+    included: bool
+
+
+@router.put("/{ai_tender_id}/documents/{doc_id}/include")
+async def set_document_included(ai_tender_id: int, doc_id: int, request: IncludeRequest,
+                                current_user: dict = Depends(get_current_user)):
+    """Step 3: tick a file Include or Skip for the next steps."""
+    conn = db()
+    try:
+        _owned(conn, ai_tender_id, current_user)
+        _doc(conn, ai_tender_id, doc_id)
+        conn.execute("UPDATE ai_tender_documents SET included = ? WHERE id = ?", (int(request.included), doc_id))
+        conn.commit()
+        return _list(conn, ai_tender_id)
+    finally:
+        conn.close()
+
+
+@router.post("/{ai_tender_id}/documents/confirm")
+async def confirm_documents(ai_tender_id: int, current_user: dict = Depends(get_current_user)):
+    """Step 3: save the ticked files as the file list the next steps use, and start the Tender
+    Brief pipeline on them right away (it chains into the outline pipeline once it succeeds)."""
+    conn = db()
+    try:
+        _owned(conn, ai_tender_id, current_user)
+        ids = _included_ids(conn, ai_tender_id)
+        if not ids:
+            raise HTTPException(400, "Tick at least one file to include")
+        conn.execute(
+            "UPDATE ai_tenders SET documents_confirmed_ids = ?, documents_confirmed_at = CURRENT_TIMESTAMP, "
+            "documents_confirmed_by = ? WHERE id = ?",
+            (json.dumps(ids), current_user["username"], ai_tender_id),
+        )
+        conn.commit()
+        result = _list(conn, ai_tender_id)
+    finally:
+        conn.close()
+    _kick_brief(ai_tender_id)
+    return result
+
+
+@router.get("/{ai_tender_id}/documents/{doc_id}/html")
+async def document_html(ai_tender_id: int, doc_id: int, current_user: dict = Depends(get_current_user)):
+    """The document's content as HTML for the proposal editor, converted without AI
+    (Word, PDF, CSV and TXT; headings, lists and tables are kept)."""
+    from api.doc_to_html import to_html
+
+    conn = db()
+    try:
+        _owned(conn, ai_tender_id, current_user)
+        d = _doc(conn, ai_tender_id, doc_id)
+    finally:
+        conn.close()
+    ext = os.path.splitext(d["name"])[1].lower()
+    path = os.path.join(DOCS_DIR, str(ai_tender_id), d["stored_name"])
+    if not os.path.isfile(path):
+        raise HTTPException(404, "File is missing on the server")
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        content = await asyncio.to_thread(to_html, data, ext)
+    except Exception as exc:  # noqa: BLE001 - corrupt or unusual file
+        raise HTTPException(422, f"Could not read {d['name']}: {exc}"[:300])
+    if content is None:
+        raise HTTPException(415, f"{ext or 'This'} files can't be added to the editor (Word, PDF, CSV and TXT can)")
+    if not content.strip():
+        raise HTTPException(422, f"No text found in {d['name']} (it may be a scanned PDF)")
+    return {"name": d["name"], "html": content}
+
+
 def documents_text(ai_tender_id: int) -> str:
     """All readable document text for one AI tender, for the AI proposal prompt."""
     conn = db()
@@ -318,10 +482,172 @@ def _obj(props: dict) -> dict:
 
 _STR = {"type": "string"}
 
+# Role of each file in the tender (Step 1 of turning documents into a proposal)
+DOC_TYPES = ("instructions", "form", "specs", "price_schedule", "amendment", "contract_terms", "other")
+
+
+def _norm_name(name: str) -> str:
+    base = os.path.splitext(os.path.basename(name or ""))[0].lower()
+    return re.sub(r"[^a-z0-9]+", "", base)
+
+
+# Step 1 is done cheaply, apart from the big analysis: a small model sees each file's name and a
+# few samples of its text (start of the file + evenly spread pieces), not the whole file.
+CLASSIFY_MODEL = "claude-haiku-5-5"
+SAMPLE_CHUNKS = 8          # pieces of text per file
+SAMPLE_CHARS = 500         # characters per piece (~8 x 500 = 4,000 characters, about 1,000 tokens)
+HEAD_CHUNKS = 3            # titles and headings are at the start, so take the first pieces in a row
+
+CLASSIFY_SCHEMA = _obj({
+    "documents": _arr(_obj({
+        "id": {"type": "integer"},
+        "category": {"type": "string", "enum": list(DOC_TYPES)},
+        "what_it_is": _STR,
+    })),
+})
+
+CLASSIFY_SYSTEM = (
+    "You classify the files of a public tender (UN agencies, World Bank, ADB and similar) by their role. "
+    "For each file you get its name and a few short samples of its text, numbered in the order they "
+    "appear in the file; [1] is the start. Return one entry per file, with its id. Categories: "
+    "instructions = invitation letter or instructions to bidders, submission rules, evaluation method; "
+    "form = returnable forms, schedules, declarations or templates the bidder must fill in and return; "
+    "specs = terms of reference, scope of work, technical specifications, drawings; "
+    "price_schedule = bill of quantities, price or financial proposal forms; "
+    "amendment = an amendment, addendum, corrigendum or clarification that changes the original documents; "
+    "contract_terms = general or special conditions of contract, draft or sample contract; "
+    "other = anything else. If a file mixes roles, pick the main one. "
+    "what_it_is is one short line saying what the file contains."
+)
+
+
+def _sample_chunks(text: Optional[str], n: int = SAMPLE_CHUNKS, size: int = SAMPLE_CHARS) -> list[str]:
+    """A few pieces of a file's text: the first HEAD_CHUNKS pieces, then pieces spread evenly
+    through the rest, so a long file costs the same as a short one."""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    chunks = [text[i:i + size] for i in range(0, len(text), size)]
+    if len(chunks) <= n:
+        return chunks
+    rest, k = chunks[HEAD_CHUNKS:], n - HEAD_CHUNKS
+    return chunks[:HEAD_CHUNKS] + [rest[int(i * len(rest) / k)] for i in range(k)]
+
+
+def _esc_attr(value: str) -> str:
+    return value.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+
+
+async def classify_documents(ai_tender_id: int, only_missing: bool = True) -> int:
+    """Classify the tender's files (by default only those without a type yet) in one small-model
+    call; returns how many were classified. Raises HTTPException on AI errors."""
+    conn = db()
+    try:
+        rows = conn.execute(
+            "SELECT id, name, text FROM ai_tender_documents WHERE ai_tender_id = ?"
+            + (" AND doc_type IS NULL" if only_missing else "") + " ORDER BY id",
+            (ai_tender_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        return 0
+    if not os.getenv("ANTHROPIC_API_KEY", "").strip():
+        raise HTTPException(503, "AI is not set up: add ANTHROPIC_API_KEY to tea_backend/.env and restart the backend")
+    files = []
+    for r in rows:
+        chunks = _sample_chunks(r["text"])
+        body = "\n".join(f"[{i + 1}] {c}" for i, c in enumerate(chunks)) or \
+            "(no text could be read from this file, e.g. a scan or picture: judge by its name)"
+        files.append(f'<file id="{r["id"]}" name="{_esc_attr(r["name"])}" '
+                     f'text_length="{len(r["text"] or "")}">\n{body}\n</file>')
+    try:
+        async with anthropic.AsyncAnthropic() as client:
+            response = await client.messages.create(
+                model=CLASSIFY_MODEL,
+                max_tokens=4000,
+                system=CLASSIFY_SYSTEM,
+                output_config={"format": {"type": "json_schema", "schema": CLASSIFY_SCHEMA}},
+                messages=[{"role": "user", "content": "\n\n".join(files)}],
+            )
+    except anthropic.APIStatusError as exc:
+        raise HTTPException(502, f"AI service error {exc.status_code} while classifying the files")
+    except anthropic.APIConnectionError:
+        raise HTTPException(502, "Could not reach the AI service")
+    if response.stop_reason in ("refusal", "max_tokens"):
+        raise HTTPException(502, "The AI could not classify the files, try again")
+    text = next((b.text for b in response.content if b.type == "text"), "")
+    wanted = {r["id"] for r in rows}
+    done = 0
+    conn = db()
+    try:
+        for item in json.loads(text).get("documents", []):
+            if item.get("id") in wanted and item.get("category") in DOC_TYPES:
+                conn.execute(
+                    "UPDATE ai_tender_documents SET doc_type = ?, doc_summary = ? WHERE id = ?",
+                    (item["category"], (item.get("what_it_is") or "")[:300], item["id"]),
+                )
+                done += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return done
+
+
+async def _classify_quietly(ai_tender_id: int) -> None:
+    """Classify new files after an upload or UNGM fetch. A failure only leaves them without a
+    type: the next upload or the analysis tries again."""
+    try:
+        await asyncio.wait_for(classify_documents(ai_tender_id), timeout=45)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Classifying documents of AI tender {ai_tender_id} failed: {exc}")
+
+
+def _documents_reviewed(conn, ai_tender_id: int) -> list[dict]:
+    """Step 1 result in the shape the analysis has always returned."""
+    return [
+        {"name": r["name"], "category": r["doc_type"], "what_it_is": r["doc_summary"] or ""}
+        for r in conn.execute(
+            "SELECT name, doc_type, doc_summary FROM ai_tender_documents "
+            "WHERE ai_tender_id = ? AND doc_type IS NOT NULL ORDER BY id", (ai_tender_id,))
+    ]
+
+
+# Step 2: the rules of the tender. Every rule carries where it was found, so the team can check it.
+_RULE = _obj({"value": _STR, "source": _STR})            # value '' = not stated in the documents
+_RULE_LIST = _arr(_obj({"rule": _STR, "source": _STR}))
+
+TENDER_RULES_SCHEMA = _obj({
+    "submission_deadline": _RULE,       # date, time and time zone exactly as written
+    "submission_method": _RULE,         # e-tendering portal / email / sealed hard copy
+    "submission_address": _RULE,        # portal URL, email address or physical address
+    "language": _RULE,
+    "currency": _RULE,
+    "bid_validity": _RULE,
+    "clarification_deadline": _RULE,
+    "envelopes": _obj({
+        "structure": {"type": "string", "enum": ["separate_technical_financial", "single", "not_stated"]},
+        "details": _STR,
+        "source": _STR,
+    }),
+    "format_requirements": _RULE_LIST,  # file types, signed/stamped, max size, copies, fonts...
+    "page_limits": _RULE_LIST,
+    "file_naming": _RULE_LIST,
+    "evaluation": _obj({
+        "method": {"type": "string", "enum": [
+            "lowest_price_compliant", "quality_cost_weighted", "pass_fail_only", "other", "not_stated",
+        ]},
+        "technical_weight": _STR,
+        "financial_weight": _STR,
+        "minimum_technical_score": _STR,
+        "details": _STR,
+        "source": _STR,
+    }),
+})
+
 ANALYSIS_SCHEMA = _obj({
     "summary": _STR,
     "buyer": _STR,
     "procurement_type": _STR,
+    "lots": _arr(_obj({"number": _STR, "title": _STR, "description": _STR})),
     "scope_of_work": _arr(_STR),
     "items_required": _arr(_obj({"name": _STR, "quantity": _STR, "specification": _STR})),
     "eligibility_requirements": _arr(_STR),
@@ -332,7 +658,6 @@ ANALYSIS_SCHEMA = _obj({
     "commercial_terms": _arr(_STR),
     "risks_and_red_flags": _arr(_STR),
     "clarification_questions": _arr(_STR),
-    "documents_reviewed": _arr(_obj({"name": _STR, "what_it_is": _STR})),
 })
 
 ANSWER_SCHEMA = _obj({
@@ -349,10 +674,134 @@ ANALYSE_SYSTEM = (
     "field empty ('' or []) instead of guessing, and never use outside knowledge about the tender. Keep "
     "quantities, units, dates and form names exactly as written. documents_to_submit lists every form, "
     "certificate or schedule the bidder must return, with the document that asks for it. "
+    "If an amendment changes a date, quantity or "
+    "requirement, use the amended value everywhere and mention the change. "
     "risks_and_red_flags covers anything that could disqualify GREEN DigitALL or make the bid costly "
     "(tight deadlines, high experience or turnover thresholds, bid security, liquidated damages, site "
     "visit requirements). clarification_questions are questions worth sending to the buyer where the "
-    "documents are unclear or contradict each other."
+    "documents are unclear or contradict each other. lots lists each lot, package or slice the tender is "
+    "split into, with its number, title and a short description, when the documents say bidders may bid "
+    "on one or more separate lots; leave it empty ([]) when the tender is a single lot/package."
+)
+
+RULES_SYSTEM = (
+    "You are a bid analyst at GREEN DigitALL reading a UN tender's solicitation documents. Use only "
+    "what the documents say. If an amendment changes a rule, use the amended rule and cite the "
+    "amendment. "
+    "Extract the rules of the tender: submission deadline (date, time and time zone "
+    "exactly as written), submission method (e-tendering portal, email or sealed hard copy) and the "
+    "address/portal/email, language, currency, bid validity period, clarification deadline; envelopes: "
+    "separate_technical_financial if the technical and financial offers must be submitted separately "
+    "(separate envelopes, files, emails or portal sections), single if one combined offer, otherwise "
+    "not_stated; format requirements (file types, signed and stamped, maximum file size, number of "
+    "copies), page limits and required file names, each as its own entry; evaluation: "
+    "lowest_price_compliant (lowest priced offer that meets the requirements), quality_cost_weighted "
+    "(technical and financial scores combined with weights; give each weight and the minimum technical "
+    "score as written), pass_fail_only (e.g. pre-qualification with no price), or other. For every rule "
+    "set source to the document name and section/clause/page it comes from; when the documents don't "
+    "state a rule, leave value and source as '' - never assume a usual UN practice. "
+)
+
+# Step 3: one row per requirement (compliance matrix)
+REQUIREMENT_CATEGORIES = ("eligibility", "technical", "documentation", "commercial", "financial", "legal", "submission", "other")
+PROPOSAL_PARTS = (
+    "cover_letter", "company_profile", "eligibility_documents", "understanding_and_approach",
+    "technical_solution", "work_plan", "team_and_cvs", "past_experience", "quality_and_risk",
+    "forms_and_declarations", "price_schedule", "commercial_terms", "other",
+)
+COMPLIANCE_SCHEMA = _obj({
+    "requirements": _arr(_obj({
+        "requirement": _STR,
+        "quote": _STR,
+        "document": _STR,
+        "page": _STR,
+        "category": {"type": "string", "enum": list(REQUIREMENT_CATEGORIES)},
+        "obligation": {"type": "string", "enum": ["mandatory", "optional"]},
+        "proposal_part": {"type": "string", "enum": list(PROPOSAL_PARTS)},
+        "answered_by": _STR,
+    })),
+})
+
+COMPLIANCE_SYSTEM = (
+    "You are a bid analyst at GREEN DigitALL building the compliance matrix for a UN tender from its "
+    "solicitation documents. Use only what the documents say. "
+    "List every requirement the bidder must meet or respond to, one row per requirement: eligibility "
+    "and qualification criteria, technical specifications and deliverables, documents and forms to "
+    "submit, commercial terms (delivery, warranty, payment, validity), financial/price requirements, "
+    "legal conditions, and submission instructions. Split a clause that contains several separate "
+    "obligations into several rows; don't repeat the same requirement twice. If an amendment changes a "
+    "requirement, use the amended version and cite the amendment. "
+    "For each row: requirement is a short plain-English statement of what we must do or provide; "
+    "quote is the exact sentence(s) copied word for word from the document (no paraphrasing, keep it "
+    "under 60 words, use ... for cuts); document is the file name; page is the page number as 'p. 12' "
+    "when the document has pages, otherwise the section or clause number (e.g. 'Section 3.2', "
+    "'Sheet BoQ, row 14'); obligation is mandatory when the text uses shall/must/required/will be "
+    "rejected/minimum or the requirement is a pass/fail criterion, optional when it says "
+    "should/may/desirable/preferred/advantage or only earns extra points; proposal_part is the part of "
+    "our proposal that answers it; answered_by names the exact form, annex, schedule or proposal "
+    "section that answers it (e.g. 'Form C - Technical Proposal Form', 'CV of Project Manager', "
+    "'Price Schedule (BoQ.xlsx)'). Order the rows as they appear in the documents."
+)
+
+# Step 1 (Tender Brief): the forms the bidder must fill in, sign or return
+FORMS_SCHEMA = _obj({
+    "forms": _arr(_obj({
+        "name": _STR,
+        "document": _STR,
+        "page": _STR,
+        "purpose": _STR,
+        "envelope": {"type": "string", "enum": ["technical", "financial", "single", "not_stated"]},
+        "mandatory": {"type": "boolean"},
+        "signature_required": {"type": "boolean"},
+        "notes": _STR,
+    })),
+})
+
+FORMS_SYSTEM = (
+    "You are a bid manager at GREEN DigitALL reading a UN tender's solicitation documents. Use only "
+    "what the documents say. List every form, schedule, annex or template in the documents that the "
+    "bidder must fill in, sign or return (e.g. proposal submission form, bidder details, declarations, "
+    "technical proposal form, price schedule / BoQ, CV template, performance statement). Give its name "
+    "exactly as in the documents, the file it is in, the page or section, its purpose, which envelope "
+    "it goes in, whether it is mandatory, whether it needs a signature/stamp, and notes (e.g. 'one per "
+    "key expert', 'do not change the format', 'only if a joint venture'). Do not list forms that are "
+    "for the buyer's internal use."
+)
+
+# Step 2 (separate pipeline, runs after the Tender Brief): proposal outline in the buyer's own structure
+OUTLINE_SCHEMA = _obj({
+    "structure_source": {"type": "string", "enum": ["buyer_specified", "partly_specified", "not_specified"]},
+    "structure_source_ref": _STR,
+    "sections": _arr(_obj({
+        "number": _STR,
+        "heading": _STR,
+        "level": {"type": "integer", "enum": [1, 2]},
+        "from_buyer": {"type": "boolean"},
+        "what_to_include": _STR,
+        "page_limit": _STR,
+        "source": _STR,
+        "proposal_parts": _arr({"type": "string", "enum": list(PROPOSAL_PARTS)}),
+    })),
+})
+
+OUTLINE_SYSTEM = (
+    "You are a bid manager at GREEN DigitALL planning the proposal for a UN tender. Use only what the "
+    "solicitation documents say. You are also given the Tender Brief already extracted from these same "
+    "documents (lots, rules and evaluation/scoring, the compliance matrix, the list of forms to fill "
+    "in): use it as context to align the outline with the scoring criteria and the forms, but build the "
+    "outline itself from the documents. "
+    "Build the outline of our proposal. If the documents (ToR, instructions to bidders, technical "
+    "proposal form, evaluation criteria) prescribe a structure or headings, use EXACTLY the buyer's "
+    "numbering, headings and order - copy the headings word for word, do not rename, merge or reorder "
+    "them - and set from_buyer true; set structure_source to buyer_specified and structure_source_ref "
+    "to the document and clause that prescribes it. If the documents only partly prescribe it, keep "
+    "the buyer's headings and add the missing sections the evaluation criteria need (from_buyer false), "
+    "structure_source partly_specified. If no structure is prescribed, build one that follows the "
+    "order of the evaluation criteria (structure_source not_specified, structure_source_ref ''). "
+    "Use level 2 for sub-headings the buyer lists under a section. For each section: what_to_include "
+    "is 1-3 sentences on what the buyer expects there (citing the evaluation criterion or ToR item it "
+    "answers); page_limit as written or ''; source is the document and clause/page the heading or "
+    "content comes from; proposal_parts are the kinds of content the section holds."
 )
 
 ASK_SYSTEM = (
@@ -366,8 +815,10 @@ ASK_SYSTEM = (
 def _ai_content(conn, ai_tender_id: int) -> tuple[list, list[int], list[str]]:
     """Content blocks for every stored document: PDFs and images as files (Claude sees layout,
     tables and scans), other files as their extracted text. Returns (blocks, doc ids, skipped)."""
+    _fill_missing_text(conn, ai_tender_id)
     rows = conn.execute(
-        "SELECT id, name, stored_name, size, text FROM ai_tender_documents WHERE ai_tender_id = ? ORDER BY id",
+        "SELECT id, name, stored_name, size, text FROM ai_tender_documents "
+        "WHERE ai_tender_id = ? AND included = 1 ORDER BY id",
         (ai_tender_id,),
     ).fetchall()
     blocks, ids, skipped = [], [], []
@@ -410,13 +861,14 @@ def _ai_content(conn, ai_tender_id: int) -> tuple[list, list[int], list[str]]:
     return blocks, ids, skipped
 
 
-async def _claude_json(system: str, content: list, schema: dict, effort: str) -> dict:
+async def _claude_json(system: str, content: list, schema: dict, effort: str, max_tokens: int = 64000,
+                       step: str = "") -> dict:
     if not os.getenv("ANTHROPIC_API_KEY", "").strip():
         raise HTTPException(503, "AI is not set up: add ANTHROPIC_API_KEY to tea_backend/.env and restart the backend")
     try:
         async with anthropic.AsyncAnthropic() as client, client.beta.messages.stream(
             model=MODEL,
-            max_tokens=32000,
+            max_tokens=max_tokens,
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
             system=system,
@@ -438,14 +890,14 @@ async def _claude_json(system: str, content: list, schema: dict, effort: str) ->
     if response.stop_reason == "refusal":
         raise HTTPException(502, "The AI declined this request")
     if response.stop_reason == "max_tokens":
-        raise HTTPException(502, "The AI answer was cut off, try again")
+        raise HTTPException(502, f"The AI answer{' for the ' + step if step else ''} was too long and was cut off. Try again; if it keeps failing, remove documents that aren't needed")
     text = next((b.text for b in response.content if b.type == "text"), "")
     return json.loads(text)
 
 
 def _doc_ids(conn, ai_tender_id: int) -> list[int]:
-    return [r[0] for r in conn.execute(
-        "SELECT id FROM ai_tender_documents WHERE ai_tender_id = ?", (ai_tender_id,))]
+    """The files the analysis works on: those included in Step 3."""
+    return _included_ids(conn, ai_tender_id)
 
 
 def _analysis_out(row: sqlite3.Row, current_ids: list[int]) -> dict:
@@ -456,12 +908,16 @@ def _analysis_out(row: sqlite3.Row, current_ids: list[int]) -> dict:
         "analysed_document_ids": analysed_ids,
         # documents were added or removed since the analysis ran
         "outdated": bool(row["documents_analysis"]) and sorted(analysed_ids) != sorted(current_ids),
+        "status": row["documents_analysis_status"],   # null | running | done | failed
+        "error": row["documents_analysis_error"],
+        "skipped": json.loads(row["documents_analysis_skipped"] or "[]"),
     }
 
 
 @router.get("/{ai_tender_id}/documents/analysis")
 async def get_documents_analysis(ai_tender_id: int, current_user: dict = Depends(get_current_user)):
-    """The last saved AI analysis of this tender's documents (analysis is null if never run)."""
+    """The last saved AI analysis of this tender's documents (analysis is null if never run),
+    plus the status of a running analysis. Poll this while status is 'running'."""
     conn = db()
     try:
         row = _owned(conn, ai_tender_id, current_user)
@@ -470,36 +926,299 @@ async def get_documents_analysis(ai_tender_id: int, current_user: dict = Depends
         conn.close()
 
 
-@router.post("/{ai_tender_id}/documents/analyse")
+_running_jobs: set[asyncio.Task] = set()  # keep references so tasks aren't garbage-collected
+
+
+def _kick_brief(ai_tender_id: int) -> None:
+    """Starts the Tender Brief pipeline (Step 1) in the background unless it's already running.
+    Called right after Confirm files, and from the manual re-analyse endpoint."""
+    conn = db()
+    try:
+        started = conn.execute(
+            "UPDATE ai_tenders SET documents_analysis_status = 'running', documents_analysis_error = NULL "
+            "WHERE id = ? AND COALESCE(documents_analysis_status, '') <> 'running'",
+            (ai_tender_id,),
+        ).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    if started:
+        task = asyncio.create_task(_brief_job(ai_tender_id))
+        _running_jobs.add(task)
+        task.add_done_callback(_running_jobs.discard)
+
+
+def _kick_outline(ai_tender_id: int) -> None:
+    """Starts the proposal outline pipeline (Step 2) in the background unless it's already
+    running. Called automatically once the Tender Brief finishes, and from the manual endpoint."""
+    conn = db()
+    try:
+        started = conn.execute(
+            "UPDATE ai_tenders SET proposal_outline_status = 'running', proposal_outline_error = NULL "
+            "WHERE id = ? AND COALESCE(proposal_outline_status, '') <> 'running'",
+            (ai_tender_id,),
+        ).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    if started:
+        task = asyncio.create_task(_outline_job(ai_tender_id))
+        _running_jobs.add(task)
+        task.add_done_callback(_running_jobs.discard)
+
+
+@router.post("/{ai_tender_id}/documents/analyse", status_code=202)
 async def analyse_documents(ai_tender_id: int, current_user: dict = Depends(get_current_user)):
-    """AI reads ONLY the stored tender documents and returns a structured breakdown for the bid team."""
+    """(Re-)starts the Tender Brief pipeline on ONLY the stored tender documents in the background
+    (it takes 1-2 minutes, longer than a proxy like nginx waits) and returns at once with status
+    'running'. Poll GET /{ai_tender_id}/documents/analysis until status is 'done' or 'failed'.
+    On success this also starts the outline pipeline (GET/POST .../documents/outline)."""
     conn = db()
     try:
         _owned(conn, ai_tender_id, current_user)
-        content, ids, skipped = _ai_content(conn, ai_tender_id)
+        if not conn.execute("SELECT 1 FROM ai_tender_documents WHERE ai_tender_id = ?", (ai_tender_id,)).fetchone():
+            raise HTTPException(400, "No documents yet. Get them from UNGM or upload them first.")
+        if not _confirmation(conn, ai_tender_id)["confirmed"]:
+            raise HTTPException(400, "Confirm the file list first (tick Include / Skip, then Confirm files)")
     finally:
         conn.close()
-    if not content:
-        raise HTTPException(400, "No readable documents yet. Get them from UNGM or upload them first.")
-
-    note = f"\n\nThese files could not be read and were not included: {', '.join(skipped)}." if skipped else ""
-    analysis = await _claude_json(
-        ANALYSE_SYSTEM,
-        content + [{"type": "text", "text": "Analyse these tender documents." + note}],
-        ANALYSIS_SCHEMA,
-        effort="high",
-    )
-
+    _kick_brief(ai_tender_id)
     conn = db()
     try:
+        row = _owned(conn, ai_tender_id, current_user)
+        return _analysis_out(row, _doc_ids(conn, ai_tender_id))
+    finally:
+        conn.close()
+
+
+async def _brief_job(ai_tender_id: int) -> None:
+    """Background job for Step 1, the Tender Brief: classification, overview (incl. lots), rules
+    (deadlines, evaluation/scoring...), compliance matrix and the forms list. Stores the result or
+    a readable error; never raises. On success it starts the outline pipeline (Step 2)."""
+    try:
+        conn = db()
+        try:
+            content, ids, skipped = _ai_content(conn, ai_tender_id)
+        finally:
+            conn.close()
+        await classify_documents(ai_tender_id)  # only files without a type yet (small model)
+        if not content:
+            raise HTTPException(400, "None of the documents can be read by the AI (only PDF, Word, Excel, text and images can)")
+        note = f"\n\nThese files could not be read and were not included: {', '.join(skipped)}." if skipped else ""
+        # Overview (incl. lots), rules, compliance matrix and forms are separate calls: one schema
+        # for everything is too large for structured output.
+        analysis, rules, compliance, forms = await asyncio.gather(
+            _claude_json(
+                ANALYSE_SYSTEM,
+                content + [{"type": "text", "text": "Analyse these tender documents." + note}],
+                ANALYSIS_SCHEMA,
+                effort="high",
+                step="document overview",
+            ),
+            _claude_json(
+                RULES_SYSTEM,
+                content + [{"type": "text", "text": "Extract the rules of this tender." + note}],
+                TENDER_RULES_SCHEMA,
+                effort="medium",
+                step="tender rules",
+            ),
+            _claude_json(
+                COMPLIANCE_SYSTEM,
+                content + [{"type": "text", "text": "Build the compliance matrix for this tender." + note}],
+                COMPLIANCE_SCHEMA,
+                effort="medium",
+                step="requirement list",
+            ),
+            _claude_json(
+                FORMS_SYSTEM,
+                content + [{"type": "text", "text": "List the forms to fill in for this tender." + note}],
+                FORMS_SCHEMA,
+                effort="medium",
+                step="forms list",
+            ),
+        )
+        analysis["tender_rules"] = rules
+        analysis["requirements"] = compliance["requirements"]
+        analysis["forms"] = forms["forms"]
+        conn = db()
+        analysis["documents_reviewed"] = _documents_reviewed(conn, ai_tender_id)
         conn.execute("""
             UPDATE ai_tenders SET documents_analysis = ?, documents_analysis_doc_ids = ?,
-                documents_analysed_at = CURRENT_TIMESTAMP WHERE id = ?
-        """, (json.dumps(analysis, ensure_ascii=False), json.dumps(ids), ai_tender_id))
+                documents_analysis_skipped = ?, documents_analysed_at = CURRENT_TIMESTAMP,
+                documents_analysis_status = 'done', documents_analysis_error = NULL
+            WHERE id = ?
+        """, (json.dumps(analysis, ensure_ascii=False), json.dumps(ids), json.dumps(skipped), ai_tender_id))
+        conn.commit()
+        conn.close()
+    except Exception as exc:  # noqa: BLE001 - store it so the UI can show it
+        error = str(exc.detail) if isinstance(exc, HTTPException) else f"Tender Brief failed: {exc}"
+        conn = db()
+        conn.execute(
+            "UPDATE ai_tenders SET documents_analysis_status = 'failed', documents_analysis_error = ? WHERE id = ?",
+            (error[:400], ai_tender_id),
+        )
+        conn.commit()
+        conn.close()
+        return
+    _kick_outline(ai_tender_id)  # Step 2 starts automatically once the Brief is ready
+
+
+def _outline_out(row: sqlite3.Row, current_ids: list[int]) -> dict:
+    outline_ids = json.loads(row["proposal_outline_doc_ids"] or "[]")
+    return {
+        "outline": json.loads(row["proposal_outline"]) if row["proposal_outline"] else None,
+        "generated_at": row["outline_generated_at"],
+        "outline_document_ids": outline_ids,
+        # documents were added or removed since the outline was built
+        "outdated": bool(row["proposal_outline"]) and sorted(outline_ids) != sorted(current_ids),
+        "status": row["proposal_outline_status"],   # null | running | done | failed
+        "error": row["proposal_outline_error"],
+        # Step 3: Kowsalya approved the outline (cleared whenever it's edited or regenerated)
+        "approved_at": row["outline_approved_at"],
+        "approved_by": row["outline_approved_by"],
+    }
+
+
+@router.get("/{ai_tender_id}/documents/outline")
+async def get_proposal_outline(ai_tender_id: int, current_user: dict = Depends(get_current_user)):
+    """The last saved Step 2 outline (outline is null if never run), plus the status of a running
+    job. Poll this while status is 'running'."""
+    conn = db()
+    try:
+        row = _owned(conn, ai_tender_id, current_user)
+        return _outline_out(row, _doc_ids(conn, ai_tender_id))
+    finally:
+        conn.close()
+
+
+@router.post("/{ai_tender_id}/documents/outline", status_code=202)
+async def start_proposal_outline(ai_tender_id: int, current_user: dict = Depends(get_current_user)):
+    """(Re-)starts Step 2, the proposal outline, from the last saved Tender Brief, without
+    re-running the Brief itself."""
+    conn = db()
+    try:
+        row = _owned(conn, ai_tender_id, current_user)
+        if not row["documents_analysis"]:
+            raise HTTPException(400, "Run 'Analyse documents' first: the outline is built from the Tender Brief.")
+    finally:
+        conn.close()
+    _kick_outline(ai_tender_id)
+    conn = db()
+    try:
+        row = _owned(conn, ai_tender_id, current_user)
+        return _outline_out(row, _doc_ids(conn, ai_tender_id))
+    finally:
+        conn.close()
+
+
+class OutlineSectionEdit(BaseModel):
+    number: str = ""
+    heading: str = Field(min_length=1, max_length=300)
+    level: int = Field(1, ge=1, le=2)
+    from_buyer: bool = False
+    what_to_include: str = ""
+    page_limit: str = ""
+    source: str = ""
+    proposal_parts: List[str] = Field(default_factory=list)
+
+
+class OutlineEdit(BaseModel):
+    sections: List[OutlineSectionEdit] = Field(min_length=1)
+
+
+@router.put("/{ai_tender_id}/documents/outline")
+async def edit_proposal_outline(ai_tender_id: int, request: OutlineEdit, current_user: dict = Depends(get_current_user)):
+    """Kowsalya edits the outline (e.g. to add a section it missed) before approving it. Clears
+    any earlier approval, since the approved content has changed."""
+    bad = next((p for s in request.sections for p in s.proposal_parts if p not in PROPOSAL_PARTS), None)
+    if bad:
+        raise HTTPException(400, f"Unknown proposal part: {bad}")
+    conn = db()
+    try:
+        row = _owned(conn, ai_tender_id, current_user)
+        if not row["proposal_outline"]:
+            raise HTTPException(400, "No outline yet to edit.")
+        outline = json.loads(row["proposal_outline"])
+        outline["sections"] = [s.model_dump() for s in request.sections]
+        conn.execute(
+            "UPDATE ai_tenders SET proposal_outline = ?, outline_approved_at = NULL, outline_approved_by = NULL "
+            "WHERE id = ?",
+            (json.dumps(outline, ensure_ascii=False), ai_tender_id),
+        )
         conn.commit()
         row = _owned(conn, ai_tender_id, current_user)
-        return {**_analysis_out(row, _doc_ids(conn, ai_tender_id)), "skipped": skipped}
+        return _outline_out(row, _doc_ids(conn, ai_tender_id))
     finally:
+        conn.close()
+
+
+@router.post("/{ai_tender_id}/documents/outline/approve")
+async def approve_proposal_outline(ai_tender_id: int, current_user: dict = Depends(get_current_user)):
+    """Step 3: Kowsalya approves the outline. Required before Step 4 (fill forms + draft) can start."""
+    conn = db()
+    try:
+        row = _owned(conn, ai_tender_id, current_user)
+        if not row["proposal_outline"]:
+            raise HTTPException(400, "No outline yet to approve.")
+        if row["proposal_outline_status"] == "running":
+            raise HTTPException(400, "The outline is still being built.")
+        conn.execute(
+            "UPDATE ai_tenders SET outline_approved_at = CURRENT_TIMESTAMP, outline_approved_by = ? WHERE id = ?",
+            (current_user["username"], ai_tender_id),
+        )
+        conn.commit()
+        row = _owned(conn, ai_tender_id, current_user)
+        return _outline_out(row, _doc_ids(conn, ai_tender_id))
+    finally:
+        conn.close()
+
+
+async def _outline_job(ai_tender_id: int) -> None:
+    """Background job for Step 2, the proposal outline: reads the raw tender documents again (for
+    the buyer's exact headings/numbering) together with the Step 1 Tender Brief as context (lots,
+    rules, forms, compliance matrix). Stores the result or a readable error; never raises."""
+    try:
+        conn = db()
+        try:
+            row = conn.execute("SELECT * FROM ai_tenders WHERE id = ?", (ai_tender_id,)).fetchone()
+            content, ids, skipped = _ai_content(conn, ai_tender_id)
+        finally:
+            conn.close()
+        if not content:
+            raise HTTPException(400, "None of the documents can be read by the AI (only PDF, Word, Excel, text and images can)")
+        brief = json.loads(row["documents_analysis"] or "{}")
+        brief_context = {k: brief.get(k) for k in (
+            "lots", "evaluation_criteria", "key_dates", "tender_rules", "forms", "requirements",
+        )}
+        note = f"\n\nThese files could not be read and were not included: {', '.join(skipped)}." if skipped else ""
+        outline = await _claude_json(
+            OUTLINE_SYSTEM,
+            content + [
+                {"type": "text", "text": "Tender Brief already extracted from these documents (for context):\n"
+                 + json.dumps(brief_context, ensure_ascii=False)},
+                {"type": "text", "text": "Build the proposal outline." + note},
+            ],
+            OUTLINE_SCHEMA,
+            effort="medium",
+            step="proposal outline",
+        )
+        conn = db()
+        conn.execute("""
+            UPDATE ai_tenders SET proposal_outline = ?, proposal_outline_doc_ids = ?,
+                outline_generated_at = CURRENT_TIMESTAMP, proposal_outline_status = 'done',
+                proposal_outline_error = NULL, outline_approved_at = NULL, outline_approved_by = NULL
+            WHERE id = ?
+        """, (json.dumps(outline, ensure_ascii=False), json.dumps(ids), ai_tender_id))
+        conn.commit()
+        conn.close()
+    except Exception as exc:  # noqa: BLE001 - store it so the UI can show it
+        error = str(exc.detail) if isinstance(exc, HTTPException) else f"Outline generation failed: {exc}"
+        conn = db()
+        conn.execute(
+            "UPDATE ai_tenders SET proposal_outline_status = 'failed', proposal_outline_error = ? WHERE id = ?",
+            (error[:400], ai_tender_id),
+        )
+        conn.commit()
         conn.close()
 
 
@@ -528,3 +1247,8 @@ async def ask_documents(ai_tender_id: int, request: AskRequest, current_user: di
 
 
 init_table()
+_startup_conn = db()
+try:
+    _fill_missing_text(_startup_conn)
+finally:
+    _startup_conn.close()

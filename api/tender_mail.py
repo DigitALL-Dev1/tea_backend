@@ -86,6 +86,12 @@ def _mail_config() -> dict:
     cfg["from"] = os.getenv("SMTP_FROM", "").strip() or cfg["user"]
     if not cfg["user"] or not cfg["password"]:
         raise HTTPException(503, "Email is not set up: add SMTP_USERNAME and SMTP_PASSWORD to tea_backend/.env")
+    if "@" not in cfg["user"]:
+        # Gmail / Google Workspace logins are the full address; a bare name makes Gmail drop the
+        # connection ("Connection unexpectedly closed"). Fall back to the From address.
+        if "@" not in cfg["from"]:
+            raise HTTPException(503, "SMTP_USERNAME in tea_backend/.env must be the full email address")
+        cfg["user"] = cfg["from"]
     return cfg
 
 
@@ -288,6 +294,9 @@ async def send_email(
         await asyncio.to_thread(_smtp_send, cfg, msg)
     except smtplib.SMTPAuthenticationError:
         raise HTTPException(503, "Gmail rejected the login – check SMTP_USERNAME / SMTP_PASSWORD (use a Gmail app password)")
+    except smtplib.SMTPServerDisconnected:
+        raise HTTPException(503, "Gmail closed the connection during login – check that SMTP_USERNAME is the full "
+                                 "email address and SMTP_PASSWORD is its app password")
     except (smtplib.SMTPException, OSError) as exc:
         raise HTTPException(502, f"Could not send the email: {exc}")
 

@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 
 from api.auth import get_current_user
 from api.optin_partners import UPLOAD_ROOT, _tender, db
-from api.suppliers import DUMMY_SUPPLIERS
+from api.suppliers import db as _suppliers_db
 
 router = APIRouter()
 Kind = Literal["supplier", "partner"]
@@ -98,10 +98,14 @@ def _mail_config() -> dict:
 def _contact(conn, kind: str, approved_id: int, contact_id: int) -> tuple[str, str | None]:
     """(name, email) of the supplier, or of a partner that is on this tender."""
     if kind == "supplier":
-        s = next((s for s in DUMMY_SUPPLIERS if s.id == contact_id), None)
+        sconn = _suppliers_db()
+        try:
+            s = sconn.execute("SELECT name, contact_email FROM suppliers WHERE id = ?", (contact_id,)).fetchone()
+        finally:
+            sconn.close()
         if not s:
             raise HTTPException(404, "Supplier not found")
-        return s.name, s.contact_email
+        return s["name"], s["contact_email"]
     row = conn.execute(
         """SELECT p.company, p.contact_email FROM tender_partners tp JOIN partners p ON p.id = tp.partner_id
            WHERE tp.approved_tender_id = ? AND tp.partner_id = ?""",

@@ -8,19 +8,21 @@ their text is extracted so the AI proposal step can read them.
 """
 import asyncio
 import base64
+import html
 import io
 import json
 import os
 import re
 import sqlite3
 import uuid
+import zipfile
 from typing import List, Optional
 
 import anthropic
 import httpx
 from bs4 import BeautifulSoup
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from api.auth import get_current_user
@@ -87,13 +89,12 @@ def init_table():
         ("documents_confirmed_ids", "TEXT"),     # Step 3: JSON list of the files confirmed for the next steps
         ("documents_confirmed_at", "TIMESTAMP"),
         ("documents_confirmed_by", "TEXT"),
-        ("proposal_outline", "TEXT"),            # Step 4 (separate pipeline): JSON outline, built from the Brief
+        ("proposal_outline", "TEXT"),            # Step 2 (separate pipeline): JSON outline, built from the Brief
         ("proposal_outline_doc_ids", "TEXT"),    # JSON list of document ids the outline was built from
         ("outline_generated_at", "TIMESTAMP"),
         ("proposal_outline_status", "TEXT"),     # NULL | running | done | failed
         ("proposal_outline_error", "TEXT"),
-        ("outline_approved_at", "TIMESTAMP"),     # Step 5: Kowsalya approved the outline (NULL = not yet)
-        ("outline_approved_by", "TEXT"),
+        ("cited_kb_item_ids", "TEXT"),           # Step 3: JSON list, every knowledge-base item cited so far
     ):
         if column not in cols:
             conn.execute(f"ALTER TABLE ai_tenders ADD COLUMN {column} {ddl}")
@@ -768,19 +769,20 @@ FORMS_SYSTEM = (
     "for the buyer's internal use."
 )
 
-# Step 2 (separate pipeline, runs after the Tender Brief): proposal outline in the buyer's own structure
+# Step 2 (separate pipeline, runs after the Tender Brief): proposal outline, with what each section
+# needs from the GREEN knowledge base (see api/knowledge_base.py)
+NEED_TYPES = ("CV", "CERTIFICATE", "PROJECT_REFERENCE", "FINANCIAL_STATEMENT", "DATASHEET", "ORG_CHART", "OTHER")
+
 OUTLINE_SCHEMA = _obj({
-    "structure_source": {"type": "string", "enum": ["buyer_specified", "partly_specified", "not_specified"]},
-    "structure_source_ref": _STR,
     "sections": _arr(_obj({
-        "number": _STR,
-        "heading": _STR,
-        "level": {"type": "integer", "enum": [1, 2]},
-        "from_buyer": {"type": "boolean"},
-        "what_to_include": _STR,
-        "page_limit": _STR,
-        "source": _STR,
-        "proposal_parts": _arr({"type": "string", "enum": list(PROPOSAL_PARTS)}),
+        "section": _STR,
+        "reason": _STR,
+        "tor_refs": _arr(_STR),
+        "needs": _arr(_obj({
+            "type": {"type": "string", "enum": list(NEED_TYPES)},
+            "role": _STR,
+            "code": _STR,
+        })),
     })),
 })
 
@@ -788,20 +790,23 @@ OUTLINE_SYSTEM = (
     "You are a bid manager at GREEN DigitALL planning the proposal for a UN tender. Use only what the "
     "solicitation documents say. You are also given the Tender Brief already extracted from these same "
     "documents (lots, rules and evaluation/scoring, the compliance matrix, the list of forms to fill "
-    "in): use it as context to align the outline with the scoring criteria and the forms, but build the "
-    "outline itself from the documents. "
-    "Build the outline of our proposal. If the documents (ToR, instructions to bidders, technical "
-    "proposal form, evaluation criteria) prescribe a structure or headings, use EXACTLY the buyer's "
-    "numbering, headings and order - copy the headings word for word, do not rename, merge or reorder "
-    "them - and set from_buyer true; set structure_source to buyer_specified and structure_source_ref "
-    "to the document and clause that prescribes it. If the documents only partly prescribe it, keep "
-    "the buyer's headings and add the missing sections the evaluation criteria need (from_buyer false), "
-    "structure_source partly_specified. If no structure is prescribed, build one that follows the "
-    "order of the evaluation criteria (structure_source not_specified, structure_source_ref ''). "
-    "Use level 2 for sub-headings the buyer lists under a section. For each section: what_to_include "
-    "is 1-3 sentences on what the buyer expects there (citing the evaluation criterion or ToR item it "
-    "answers); page_limit as written or ''; source is the document and clause/page the heading or "
-    "content comes from; proposal_parts are the kinds of content the section holds."
+    "in): use it to align the outline with the scoring table and the forms, but build the outline "
+    "itself from the documents.\n"
+    "Build the outline of our proposal, one entry per section, in the buyer's order. If the documents "
+    "(ToR, instructions to bidders, technical proposal form, evaluation criteria) prescribe a structure, "
+    "'section' is EXACTLY the buyer's own number and heading, word for word (e.g. '4. Key personnel') - "
+    "do not rename, merge or reorder them. If nothing is prescribed, build sections that follow the "
+    "order of the evaluation criteria.\n"
+    "For each section: 'reason' says in a few words why it matters, citing the scoring table or ToR "
+    "(e.g. 'Section III, 25 pts', 'Mandatory, Section I'); 'tor_refs' lists the ToR/evaluation clauses "
+    "it answers (e.g. 'Section II §6'); 'needs' lists every item our knowledge base should supply to "
+    "write this section: a CV for each named key expert role, a certificate, a project reference, a "
+    "financial statement, a datasheet, an org chart, or something else (type OTHER). For a CV, role is "
+    "the expert's role exactly as the ToR names it (e.g. 'Team Leader'); for a CERTIFICATE, DATASHEET "
+    "or OTHER, code is the item's plain-language name, the way a bid library would title it (e.g. "
+    "'Certificate of Registration', 'business licence', 'solar module datasheet') - not an internal "
+    "code. Leave the field that doesn't apply ('' for role or code) empty. A purely narrative section "
+    "that needs nothing from the library has an empty needs list."
 )
 
 ASK_SYSTEM = (
@@ -1063,19 +1068,21 @@ async def _brief_job(ai_tender_id: int) -> None:
     _kick_outline(ai_tender_id)  # Step 2 starts automatically once the Brief is ready
 
 
-def _outline_out(row: sqlite3.Row, current_ids: list[int]) -> dict:
+def _outline_out(conn: sqlite3.Connection, row: sqlite3.Row, current_ids: list[int]) -> dict:
     outline_ids = json.loads(row["proposal_outline_doc_ids"] or "[]")
+    outline = json.loads(row["proposal_outline"]) if row["proposal_outline"] else None
+    if outline:
+        from api.knowledge_base import match_needs  # here: that module imports this one
+        for section in outline.get("sections", []):
+            section["needs"] = match_needs(conn, section.get("needs", []))
     return {
-        "outline": json.loads(row["proposal_outline"]) if row["proposal_outline"] else None,
+        "outline": outline,
         "generated_at": row["outline_generated_at"],
         "outline_document_ids": outline_ids,
         # documents were added or removed since the outline was built
         "outdated": bool(row["proposal_outline"]) and sorted(outline_ids) != sorted(current_ids),
         "status": row["proposal_outline_status"],   # null | running | done | failed
         "error": row["proposal_outline_error"],
-        # Step 3: Kowsalya approved the outline (cleared whenever it's edited or regenerated)
-        "approved_at": row["outline_approved_at"],
-        "approved_by": row["outline_approved_by"],
     }
 
 
@@ -1086,7 +1093,7 @@ async def get_proposal_outline(ai_tender_id: int, current_user: dict = Depends(g
     conn = db()
     try:
         row = _owned(conn, ai_tender_id, current_user)
-        return _outline_out(row, _doc_ids(conn, ai_tender_id))
+        return _outline_out(conn, row, _doc_ids(conn, ai_tender_id))
     finally:
         conn.close()
 
@@ -1106,71 +1113,195 @@ async def start_proposal_outline(ai_tender_id: int, current_user: dict = Depends
     conn = db()
     try:
         row = _owned(conn, ai_tender_id, current_user)
-        return _outline_out(row, _doc_ids(conn, ai_tender_id))
+        return _outline_out(conn, row, _doc_ids(conn, ai_tender_id))
     finally:
         conn.close()
 
 
-class OutlineSectionEdit(BaseModel):
-    number: str = ""
-    heading: str = Field(min_length=1, max_length=300)
-    level: int = Field(1, ge=1, le=2)
-    from_buyer: bool = False
-    what_to_include: str = ""
-    page_limit: str = ""
-    source: str = ""
-    proposal_parts: List[str] = Field(default_factory=list)
+# ---------------------------------------------------------------- Step 3: draft one section
+
+SECTION_DRAFT_SCHEMA = _obj({
+    "html": _STR,
+    "citations": _arr(_obj({"item_id": {"type": "integer"}, "title": _STR})),
+})
+
+SECTION_DRAFT_SYSTEM = (
+    "You are a bid writer at GREEN DigitALL drafting one section of a UN tender proposal. You are given "
+    "the tender's own solicitation documents (for the ToR wording and scoring that apply to this "
+    "section) and the GREEN knowledge base material (CVs, certificates, project references, financial "
+    "statements, datasheets...) that this section needs.\n"
+    "Write ONLY this section's body - no heading, that is added separately - as clean HTML (paragraphs, "
+    "and a <ul>/<ol> list where that reads better). Answer exactly what the ToR asks of this section and "
+    "why it scores well, using ONLY facts actually present in the tender documents or the knowledge base "
+    "material given to you: never invent a name, number, date or qualification.\n"
+    "End every sentence that states a fact drawn from a knowledge base item (a person's experience, a "
+    "certificate's validity, a project's value, a financial figure...) with a citation in this exact "
+    "form: '\U0001F4CE <the item's title>' (e.g. '\U0001F4CE CV – J. Kila'). If a need has no matching "
+    "knowledge base item, still write the section from the tender documents alone and close with a short "
+    "note of what is still missing (e.g. 'Team Leader CV to be added').\n"
+    "A knowledge base item marked '(scanned image on file, not machine-readable)' already exists and is "
+    "already a signed/stamped original - its picture is attached right after this section automatically, "
+    "so cite it like any other item, but never say it still needs to be uploaded or supplied; only note, "
+    "if true, that a specific detail (a name, a date) could not be read off it and should be checked.\n"
+    "citations lists, once each, every knowledge base item you actually cited (its id and title, copied "
+    "exactly from the material given to you)."
+)
 
 
-class OutlineEdit(BaseModel):
-    sections: List[OutlineSectionEdit] = Field(min_length=1)
+class SectionNeed(BaseModel):
+    type: str
+    role: str = ""
+    code: str = ""
 
 
-@router.put("/{ai_tender_id}/documents/outline")
-async def edit_proposal_outline(ai_tender_id: int, request: OutlineEdit, current_user: dict = Depends(get_current_user)):
-    """Kowsalya edits the outline (e.g. to add a section it missed) before approving it. Clears
-    any earlier approval, since the approved content has changed."""
-    bad = next((p for s in request.sections for p in s.proposal_parts if p not in PROPOSAL_PARTS), None)
-    if bad:
-        raise HTTPException(400, f"Unknown proposal part: {bad}")
+class DraftSectionRequest(BaseModel):
+    section: str = Field(min_length=1, max_length=300)
+    reason: str = ""
+    tor_refs: list[str] = []
+    needs: list[SectionNeed] = []
+
+
+@router.post("/{ai_tender_id}/documents/outline/sections/draft")
+async def draft_outline_section(ai_tender_id: int, request: DraftSectionRequest,
+                                 current_user: dict = Depends(get_current_user)):
+    """Step 3: drafts one proposal section from the tender documents plus whatever the GREEN
+    knowledge base has for its needs, citing the knowledge-base item behind every fact."""
+    from api.knowledge_base import matched_items_for_needs
+
+    conn = db()
+    try:
+        _owned(conn, ai_tender_id, current_user)
+        content, _, skipped = _ai_content(conn, ai_tender_id)
+        kb_items = matched_items_for_needs(conn, [n.model_dump() for n in request.needs])
+    finally:
+        conn.close()
+    if not content:
+        raise HTTPException(400, "No readable documents yet. Get them from UNGM or upload them first.")
+
+    def _kb_body(it: sqlite3.Row) -> str:
+        if it["text"] or it["summary"]:
+            return (it["text"] or it["summary"]).strip()[:20_000]
+        name = it["original_name"] or it["stored_name"] or ""
+        if it["stored_name"] and os.path.splitext(name)[1].lower() in IMAGE_TYPES:
+            return "(scanned image on file, not machine-readable)"
+        return "(no stored content for this item)"
+
+    kb_text = "\n\n".join(
+        f"[KB#{it['id']}] {it['title'] or it['role'] or it['code']} "
+        f"({it['type']}{', ' + it['company'] if it['company'] else ''})\n{_kb_body(it)}"
+        for it in kb_items
+    ) or "(nothing in the GREEN knowledge base covers this section's needs yet)"
+
+    note = f"\n\nThese tender files could not be read and were not included: {', '.join(skipped)}." if skipped else ""
+    result = await _claude_json(
+        SECTION_DRAFT_SYSTEM,
+        content + [
+            {"type": "text", "text": "Section to write:\n" + json.dumps({
+                "section": request.section, "reason": request.reason, "tor_refs": request.tor_refs,
+            }, ensure_ascii=False)},
+            {"type": "text", "text": "GREEN knowledge base material for this section:\n" + kb_text},
+            {"type": "text", "text": "Write this section." + note},
+        ],
+        SECTION_DRAFT_SCHEMA,
+        effort="medium",
+        step=f'drafting "{request.section}"',
+    )
+
+    cited_ids = sorted({c["item_id"] for c in result.get("citations", [])})
+    if cited_ids:
+        conn = db()
+        try:
+            row = conn.execute("SELECT cited_kb_item_ids FROM ai_tenders WHERE id = ?", (ai_tender_id,)).fetchone()
+            existing = set(json.loads(row["cited_kb_item_ids"] or "[]")) if row else set()
+            conn.execute(
+                "UPDATE ai_tenders SET cited_kb_item_ids = ? WHERE id = ?",
+                (json.dumps(sorted(existing | set(cited_ids))), ai_tender_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    # a stamp, signature or photo can't be "read" as text - show the actual picture, not just its citation
+    from api.knowledge_base import KB_FILES_DIR
+
+    images = []
+    for it in kb_items:
+        if it["id"] not in cited_ids or not it["stored_name"]:
+            continue
+        name = it["original_name"] or it["stored_name"]
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in IMAGE_TYPES:
+            continue
+        path = os.path.join(KB_FILES_DIR, it["stored_name"])
+        if not os.path.isfile(path):
+            continue
+        with open(path, "rb") as f:
+            b64 = base64.standard_b64encode(f.read()).decode()
+        title = it["title"] or name
+        images.append(
+            f'<figure><img src="data:{IMAGE_TYPES[ext]};base64,{b64}" alt="{html.escape(title)}">'
+            f'<figcaption>\U0001F4CE {html.escape(title)}</figcaption></figure>'
+        )
+    if images:
+        result["html"] += "".join(images)
+    return result
+
+
+@router.get("/{ai_tender_id}/documents/outline/sections/citations")
+async def get_cited_knowledge_base_items(ai_tender_id: int, current_user: dict = Depends(get_current_user)):
+    """Every knowledge base item Step 3 has cited so far for this tender - the CVs, certificates
+    etc. to attach to the submitted proposal package."""
+    from api.knowledge_base import _item_out
+
     conn = db()
     try:
         row = _owned(conn, ai_tender_id, current_user)
-        if not row["proposal_outline"]:
-            raise HTTPException(400, "No outline yet to edit.")
-        outline = json.loads(row["proposal_outline"])
-        outline["sections"] = [s.model_dump() for s in request.sections]
-        conn.execute(
-            "UPDATE ai_tenders SET proposal_outline = ?, outline_approved_at = NULL, outline_approved_by = NULL "
-            "WHERE id = ?",
-            (json.dumps(outline, ensure_ascii=False), ai_tender_id),
-        )
-        conn.commit()
-        row = _owned(conn, ai_tender_id, current_user)
-        return _outline_out(row, _doc_ids(conn, ai_tender_id))
+        ids = json.loads(row["cited_kb_item_ids"] or "[]")
+        if not ids:
+            return {"items": []}
+        placeholders = ",".join("?" * len(ids))
+        items = conn.execute(f"SELECT * FROM kb_items WHERE id IN ({placeholders})", ids).fetchall()
+        return {"items": [_item_out(r) for r in items]}
     finally:
         conn.close()
 
 
-@router.post("/{ai_tender_id}/documents/outline/approve")
-async def approve_proposal_outline(ai_tender_id: int, current_user: dict = Depends(get_current_user)):
-    """Step 3: Kowsalya approves the outline. Required before Step 4 (fill forms + draft) can start."""
+@router.get("/{ai_tender_id}/documents/outline/sections/citations/zip")
+async def download_cited_knowledge_base_items(ai_tender_id: int, current_user: dict = Depends(get_current_user)):
+    """A zip of the actual files behind every cited knowledge base item that has one (a library
+    entry with no separate file - use 'Add standard annexes' for those instead)."""
+    from api.knowledge_base import KB_FILES_DIR
+
     conn = db()
     try:
         row = _owned(conn, ai_tender_id, current_user)
-        if not row["proposal_outline"]:
-            raise HTTPException(400, "No outline yet to approve.")
-        if row["proposal_outline_status"] == "running":
-            raise HTTPException(400, "The outline is still being built.")
-        conn.execute(
-            "UPDATE ai_tenders SET outline_approved_at = CURRENT_TIMESTAMP, outline_approved_by = ? WHERE id = ?",
-            (current_user["username"], ai_tender_id),
-        )
-        conn.commit()
-        row = _owned(conn, ai_tender_id, current_user)
-        return _outline_out(row, _doc_ids(conn, ai_tender_id))
+        ids = json.loads(row["cited_kb_item_ids"] or "[]")
+        items = []
+        if ids:
+            placeholders = ",".join("?" * len(ids))
+            items = conn.execute(
+                f"SELECT * FROM kb_items WHERE id IN ({placeholders}) AND stored_name IS NOT NULL", ids
+            ).fetchall()
     finally:
         conn.close()
+    if not items:
+        raise HTTPException(404, "No attachable files among the cited knowledge base items yet")
+    buf = io.BytesIO()
+    used_names: set = set()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for it in items:
+            path = os.path.join(KB_FILES_DIR, it["stored_name"])
+            if not os.path.isfile(path):
+                continue
+            name = it["original_name"] or it["stored_name"]
+            if name in used_names:
+                name = f"{it['id']}_{name}"
+            used_names.add(name)
+            zf.write(path, arcname=name)
+    buf.seek(0)
+    return StreamingResponse(buf, media_type="application/zip", headers={
+        "Content-Disposition": f'attachment; filename="tender_{ai_tender_id}_annexes.zip"',
+    })
 
 
 async def _outline_job(ai_tender_id: int) -> None:
@@ -1206,7 +1337,7 @@ async def _outline_job(ai_tender_id: int) -> None:
         conn.execute("""
             UPDATE ai_tenders SET proposal_outline = ?, proposal_outline_doc_ids = ?,
                 outline_generated_at = CURRENT_TIMESTAMP, proposal_outline_status = 'done',
-                proposal_outline_error = NULL, outline_approved_at = NULL, outline_approved_by = NULL
+                proposal_outline_error = NULL
             WHERE id = ?
         """, (json.dumps(outline, ensure_ascii=False), json.dumps(ids), ai_tender_id))
         conn.commit()

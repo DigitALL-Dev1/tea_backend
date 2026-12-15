@@ -62,6 +62,17 @@ def init_ai_tenders_table():
     ):
         if column not in existing:
             conn.execute(f"ALTER TABLE ai_tenders ADD COLUMN {column} {ddl}")
+    # Steps 3-5 (approve/edit outline, fill forms + draft, check & review) were removed: drop their columns.
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(ai_tenders)")}
+    for column in (
+        "outline_approved_at", "outline_approved_by",
+        "proposal_draft", "proposal_draft_status", "proposal_draft_error", "proposal_drafted_at",
+        "proposal_check", "proposal_check_status", "proposal_check_error", "proposal_checked_at",
+        "signature_checklist_done", "review_status", "review_submitted_at", "review_submitted_note",
+        "technical_reviewer_id", "technical_reviewed_at", "technical_review_note",
+    ):
+        if column in existing:
+            conn.execute(f"ALTER TABLE ai_tenders DROP COLUMN {column}")
     conn.commit()
     conn.close()
 
@@ -251,14 +262,11 @@ async def save_proposal(
     conn = get_db_connection()
     try:
         row = _get_owned(conn, ai_tender_id, current_user["id"])
-        from api.proposal_review import assert_editable  # here: that module imports this one
-        review_status = assert_editable(row)  # locked while with Technical review; a change clears approval
         conn.execute("""
             UPDATE ai_tenders
-            SET proposal_html = ?, proposal_source = 'user', proposal_updated_at = CURRENT_TIMESTAMP,
-                review_status = ?
+            SET proposal_html = ?, proposal_source = 'user', proposal_updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
-        """, (request.proposal_html, review_status, ai_tender_id))
+        """, (request.proposal_html, ai_tender_id))
         if request.proposal_cover is not None:
             conn.execute(
                 "UPDATE ai_tenders SET proposal_cover = ? WHERE id = ?",

@@ -11,14 +11,15 @@ from api.bid_request import router as bid_request_router
 from api.approved_tenders import router as approved_tenders_router
 from api.ai_tenders import router as ai_tenders_router
 from api.tender_documents import router as tender_documents_router
-from api.proposal_draft import router as proposal_draft_router
-from api.proposal_review import router as proposal_review_router
 from api.proposal_export import router as proposal_export_router
+from api.knowledge_base import router as knowledge_base_router
 from api.dashboard import router as dashboard_router
 from api.search_settings import router as search_settings_router
 from api.ai_score import router as ai_score_router
 from api.optin_partners import router as optin_partners_router, partners_router
 from api.suppliers import router as suppliers_router
+from api.supplier_quotes import router as supplier_quotes_router
+from api.submission import router as submission_router
 from api.tender_mail import router as tender_mail_router
 
 
@@ -47,17 +48,19 @@ app.add_middleware(
 app.include_router(auth_router, prefix="/api/v1/auth", tags=["Authentication"])
 app.include_router(bid_request_router, prefix="/api/v1/bid-requests", tags=["Bid Requests"])
 app.include_router(approved_tenders_router, prefix="/api/v1/approved-tenders", tags=["Approved Tenders"])
-# before ai_tenders: its /{ai_tender_id} routes would otherwise catch /reviews/technical
-app.include_router(proposal_review_router, prefix="/api/v1/ai-tenders", tags=["Proposal Check & Review"])
 app.include_router(proposal_export_router, prefix="/api/v1/ai-tenders", tags=["Proposal Export"])
+# Registered before ai_tenders_router: their literal "/supplier-quotes" and "/submission" paths
+# would otherwise be swallowed by ai_tenders_router's GET /{ai_tender_id} (all one path segment deep).
+app.include_router(supplier_quotes_router, prefix="/api/v1/ai-tenders", tags=["Supplier Quotes"])
+app.include_router(submission_router, prefix="/api/v1/ai-tenders", tags=["Submission"])
 app.include_router(ai_tenders_router, prefix="/api/v1/ai-tenders", tags=["AI Tenders"])
 app.include_router(tender_documents_router, prefix="/api/v1/ai-tenders", tags=["Tender Documents"])
-app.include_router(proposal_draft_router, prefix="/api/v1/ai-tenders", tags=["Proposal Draft"])
 app.include_router(dashboard_router, prefix="/api/v1/dashboard", tags=["Dashboard"])
 app.include_router(search_settings_router, prefix="/api/v1/settings", tags=["Settings"])
 app.include_router(tender_router, prefix="/api/v1/tenders", tags=["Tenders"])
 app.include_router(ai_score_router, prefix="/api/v1/ai-score", tags=["AI Score"])
 app.include_router(partners_router, prefix="/api/v1/partners", tags=["Partners"])
+app.include_router(knowledge_base_router, prefix="/api/v1/knowledge-base", tags=["Knowledge Base"])
 app.include_router(optin_partners_router, prefix="/api/v1/optin-partners", tags=["Opt-in & Partners"])
 app.include_router(suppliers_router, prefix="/api/v1/suppliers", tags=["Suppliers"])
 app.include_router(tender_mail_router, prefix="/api/v1/tender-mail", tags=["Tender Mail"])

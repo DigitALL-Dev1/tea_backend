@@ -1,13 +1,54 @@
-"""Dummy Suppliers API – placeholder supplier directory for the agency portal opt-in flow.
-Returns a static list for now; swap for a real table/register once requirements are confirmed.
+"""GREEN's supplier directory - used to draft a request-for-quotation email to a named supplier.
+A real table now (used to be a hardcoded placeholder list); S08 Supplier Quotes does NOT read from
+here - its own price lists are uploaded directly in that module, not tied to this directory.
 """
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from api import tender_documents as td
 from api.auth import get_current_user
-from api.optin_partners import _ask_claude, _tender, _tender_text, db
+from api.optin_partners import _ask_claude, _tender, _tender_text
+from api.optin_partners import db as _optin_db
 
 router = APIRouter()
+
+# the same six suppliers the old placeholder API returned, kept once as a starting point
+_SEED_SUPPLIERS = [
+    ("Pacific Trading Co.", "Papua New Guinea", "Construction Materials", "sales@pacifictrading.com", 4.5),
+    ("Highlands Logistics Ltd.", "Papua New Guinea", "Freight & Logistics", "info@highlandslogistics.com", 4.2),
+    ("Coral Sea Office Supplies", "Fiji", "Office Supplies", "orders@coralseaoffice.com", 4.0),
+    ("Southern Cross IT Solutions", "Australia", "IT Equipment", "hello@southerncrossit.com", 4.7),
+    ("Melanesia Medical Supplies", "Papua New Guinea", "Medical Supplies", "contact@melanesiamed.com", 4.3),
+]
+
+
+def db():
+    return td.db()
+
+
+def init_table():
+    conn = db()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS suppliers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            country TEXT,
+            category TEXT,
+            contact_email TEXT,
+            rating REAL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    if not conn.execute("SELECT 1 FROM suppliers LIMIT 1").fetchone():
+        conn.executemany(
+            "INSERT INTO suppliers (name, country, category, contact_email, rating) VALUES (?, ?, ?, ?, ?)",
+            _SEED_SUPPLIERS,
+        )
+    conn.commit()
+    conn.close()
+
+
+init_table()
 
 
 class Supplier(BaseModel):
@@ -19,20 +60,15 @@ class Supplier(BaseModel):
     rating: float
 
 
-DUMMY_SUPPLIERS: list[Supplier] = [
-    Supplier(id=1, name="Pacific Trading Co.", country="Papua New Guinea", category="Construction Materials", contact_email="sales@pacifictrading.com", rating=4.5),
-    Supplier(id=2, name="Highlands Logistics Ltd.", country="Papua New Guinea", category="Freight & Logistics", contact_email="info@highlandslogistics.com", rating=4.2),
-    Supplier(id=3, name="Coral Sea Office Supplies", country="Fiji", category="Office Supplies", contact_email="orders@coralseaoffice.com", rating=4.0),
-    Supplier(id=4, name="Southern Cross IT Solutions", country="Australia", category="IT Equipment", contact_email="hello@southerncrossit.com", rating=4.7),
-    Supplier(id=5, name="Melanesia Medical Supplies", country="Papua New Guinea", category="Medical Supplies", contact_email="contact@melanesiamed.com", rating=4.3),
-    Supplier(id=6, name="Zain Israr", country="Papua New Guinea", category="General Supplies", contact_email="zainisrar2007@gmail.com", rating=4.8),
-]
-
-
 @router.get("", response_model=list[Supplier])
 async def list_suppliers(current_user: dict = Depends(get_current_user)):
-    """Dummy endpoint returning a static supplier directory."""
-    return DUMMY_SUPPLIERS
+    """GREEN's supplier directory."""
+    conn = db()
+    try:
+        rows = conn.execute("SELECT * FROM suppliers ORDER BY name").fetchall()
+        return [Supplier(**dict(r)) for r in rows]
+    finally:
+        conn.close()
 
 
 SUPPLIER_EMAIL_SCHEMA = {
@@ -69,16 +105,22 @@ async def ai_draft_supplier_email(
     approved_id: int, body: SupplierEmailIn, current_user: dict = Depends(get_current_user)
 ):
     """AI drafts a quotation-request email to the chosen supplier from the tender + supplier data.
-    Not saved and not sent – the user reviews and edits it."""
-    supplier = next((s for s in DUMMY_SUPPLIERS if s.id == body.supplier_id), None)
+    Not saved and not sent - the user reviews and edits it."""
+    conn = db()
+    try:
+        supplier = conn.execute("SELECT * FROM suppliers WHERE id = ?", (body.supplier_id,)).fetchone()
+    finally:
+        conn.close()
     if not supplier:
         raise HTTPException(404, "Supplier not found")
-    conn = db()
+    conn = _optin_db()
     tender = _tender(conn, approved_id, current_user)
     conn.commit()
     conn.close()
 
-    supplier_text = "\n".join(f"{k}: {v}" for k, v in supplier.model_dump().items() if k != "id")
+    supplier_text = "\n".join(
+        f"{k}: {v}" for k, v in dict(supplier).items() if k not in ("id", "created_at")
+    )
     return await _ask_claude(
         "You help GREEN DigitALL, a solar and renewable-energy company, source goods for a UN tender. "
         "First list the products/services from the tender that this supplier could provide, given its "
